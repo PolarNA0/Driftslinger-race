@@ -206,7 +206,9 @@ func attach_game(g: Game) -> void:
 
 
 func _process(_delta: float) -> void:
-        if game == null or game.car == null or _paused:
+        if _paused:
+                return
+        if game == null or game.car == null:
                 _silence_loops()
                 return
         var car := game.car

@@ -41,6 +41,8 @@ func _initialize() -> void:
 	Storage._write(name, {"n": 3})
 	_check("the next write clears the stale temp", not FileAccess.file_exists(tmp))
 	_check("...and keeps the new value", int(Storage._read(name, {}).get("n", 0)) == 3)
+	Storage._write(name, ["wrong shape"])
+	_check("a save with the wrong JSON shape uses the fallback", Storage._read(name, {}) == {})
 	_remove(tmp)
 	_remove(path)
 

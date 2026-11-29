@@ -22,6 +22,12 @@ const NAMES_NAME := "names.v1"
 const IDNAMES_NAME := "idnames.v1"
 
 const MIN_PASSWORD := 6
+static var _refreshes := {}
+
+
+class PendingRefresh extends RefCounted:
+	signal completed
+	var token := ""
 
 
 static func _path(name: String) -> String:
@@ -131,23 +137,33 @@ static func _to_session(d: Dictionary, prev: Variant = null) -> Dictionary:
 
 # Trade the refresh token for a new access token, or "" if it will not.
 static func _refresh_session(s: Dictionary) -> String:
+	var refresh_token := str(s.get("refresh_token", ""))
+	if refresh_token == "":
+		return ""
+	if _refreshes.has(refresh_token):
+		var pending: PendingRefresh = _refreshes[refresh_token]
+		await pending.completed
+		return pending.token
+	var refresh := PendingRefresh.new()
+	_refreshes[refresh_token] = refresh
 	var res: Dictionary = await Net.shared().post_json(
 		"%s/token?grant_type=refresh_token" % NetConfig.auth_endpoint(),
 		NetConfig.auth_headers(""),
-		{"refresh_token": str(s.get("refresh_token", ""))},
+		{"refresh_token": refresh_token},
 	)
-	if not bool(res["ok"]):
-		# A 4xx means the refresh token is dead; a transport failure means we are
-		# offline and should keep the session for later.
-		if int(res["status"]) >= 400:
+	var current: Variant = _read_session()
+	if current is Dictionary and str(current.get("refresh_token", "")) == refresh_token:
+		var status := int(res["status"])
+		if status in [400, 401, 403]:
 			_write_session(null)
-		return ""
-	var body: Variant = res["body"]
-	if not (body is Dictionary):
-		return ""
-	var next := _to_session(body, s)
-	_write_session(next)
-	return str(next["access_token"])
+		elif bool(res["ok"]) and res["body"] is Dictionary:
+			var next := _to_session(res["body"], current)
+			if str(next["access_token"]) != "" and str(next["refresh_token"]) != "":
+				_write_session(next)
+				refresh.token = str(next["access_token"])
+	_refreshes.erase(refresh_token)
+	refresh.completed.emit()
+	return refresh.token
 
 
 # A usable access token, refreshing it if it is close to expiry.

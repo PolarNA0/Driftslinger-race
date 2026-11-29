@@ -35,6 +35,7 @@ var key_capturing := ""              # which binding a key press will capture, "
 var input_key := KEY_SPACE           # the bound play key on a desktop keyboard
 var reset_key := KEY_R               # restarts the current run
 var pause_key := KEY_ESCAPE          # pauses and resumes the current run
+var _drift_sources := {}
 
 var menu_seed := 1
 var menu_mode := "speedrun"
@@ -63,10 +64,8 @@ var dlg_accept: Callable = Callable()
 var board_seed := 1
 var board_mode := "speedrun"   # "speedrun" ranks times, "endless" ranks distances
 var board_page_no := 1
-var board_reals := []          # real runs on board_seed, as the server last returned
-var board_reals_seed := 0
-var board_reals_mode := ""     # the mode board_reals belongs to, so seed 7 speedrun
-                               # and seed 7 endless are never confused
+var _board_cache := {}
+var _boards_loading := {}
 var watching: Variant = null   # {kind, seed, name, time, label, tag, sub}
 
 var acct_mode := "login"
@@ -614,6 +613,7 @@ func _build_hud() -> void:
 	hud_mode = _label("SPEEDRUN", 10)
 	hud_mode.add_theme_font_override("font", UiTheme.font_weight(600))
 	hud_mode.add_theme_color_override("font_color", UiTheme.HUD_DIM)
+	hud_mode.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_hud_shadow(hud_mode)
 	hud_mode.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	top.add_child(hud_mode)
@@ -645,16 +645,20 @@ func _build_hud() -> void:
 	# Name the input the player actually has: a phone taps the screen, a desktop
 	# holds the mouse or Space. A touch-first hint on a laptop reads as "I need a
 	# touchscreen".
-	var hint_text := "Hold anywhere to swing" if DisplayServer.is_touchscreen_available() else "Hold click or Space to swing"
-	hint_label = _label(hint_text, 18)
+	hint_label = _label("", 16)
 	hint_label.add_theme_color_override("font_color", UiTheme.HUD_INK)
 	_hud_shadow(hint_label, 4)
 	hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	hint_label.set_anchors_preset(Control.PRESET_CENTER)
+	hint_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hint_label.anchor_left = 0.05
+	hint_label.anchor_right = 0.95
+	hint_label.anchor_top = 0.5
+	hint_label.anchor_bottom = 0.5
 	hint_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	ui_root.add_child(hint_label)
 
 	btn_pause = _ghost_button("II", _on_pause)
+	btn_pause.focus_mode = Control.FOCUS_NONE
 	_anchor(btn_pause, Control.PRESET_TOP_RIGHT, 16, 44)
 	btn_restart_round = _round_icon_button(_on_restart_round)
 	btn_restart_round.visible = false
@@ -716,7 +720,6 @@ func _build_shell() -> void:
 	editor.app = self
 	editor.closed.connect(_on_editor_closed)
 	editor.play_requested.connect(_on_editor_play)
-	editor.changed.connect(_refresh_custom_list)
 	ui_root.add_child(editor)
 
 
@@ -998,6 +1001,7 @@ func _open_editor(id: int) -> void:
 
 
 func _on_editor_closed() -> void:
+	editor.persist()
 	editor.visible = false
 	_refresh_editor_list()
 	_refresh_custom_list()
@@ -1006,12 +1010,13 @@ func _on_editor_closed() -> void:
 
 
 func _on_editor_play() -> void:
+	editor.persist()
 	var opts := CustomTracks.opts_for_id(editor.id)
 	var v := CustomTracks.validate(editor.ops)
 	if not bool(v["ok"]) or opts.is_empty():
 		return
 	editor.visible = false
-	_start_run(editor.id)
+	_start_run(editor.id, "speedrun")
 
 
 func _rename_custom(id: int, current: String) -> void:
@@ -1495,6 +1500,7 @@ func _build_car_list(parent: Node) -> void:
 			Storage.set_pref("carSkin", idx)
 			game.car_skin = idx
 			game.renderer.car_index = idx
+			game.renderer.queue_redraw()
 			_refresh_car_list()
 			_refresh_car_preview())
 		grid.add_child(b)
@@ -1976,7 +1982,6 @@ func _after_sign_in() -> void:
 	# with the previous account's (or guest) times and they would not update again
 	# until something else triggered a redraw.
 	await _sync_my_runs()
-	_refresh_track_list()
 	await _flush_queue()
 
 
@@ -1996,6 +2001,7 @@ func _boot_account() -> void:
 		return
 	_refresh_account_page()
 	await _sync_my_runs()
+	await _flush_queue()
 
 
 # Pull the signed-in player's best times back from the server.
@@ -2004,12 +2010,19 @@ func _boot_account() -> void:
 # records are empty even though the account holds times. Merging is a lower-only
 # write, so a better local time is never lost to a worse server one.
 func _sync_my_runs() -> void:
+	var user := Account.current_user_id()
+	if user == "" or Account.current_account() == "":
+		return
 	var runs: Variant = await Api.fetch_my_runs()
+	if Account.current_user_id() != user:
+		return
 	if runs != null:
 		_merge_my_runs(runs)
 	# Endless distances come down too: the account is the source of truth, so a fresh
 	# device pulls its endless bests back rather than showing nothing.
 	var endless: Variant = await Api.fetch_my_endless()
+	if Account.current_user_id() != user:
+		return
 	if endless != null:
 		_merge_my_endless(endless)
 	_refresh_track_list()
@@ -2028,10 +2041,8 @@ func _merge_my_runs(runs: Array) -> void:
 		var steps: Variant = row.get("steps")
 		if steps == null or str(steps) == "":
 			continue
-		# Store the replay whenever this device has none, not only when the server
-		# time is the current best. A run set on another device has no local replay,
-		# and without one the board cannot play it back.
-		if Storage.get_replay(seed) == null:
+		var replay: Variant = Storage.get_replay(seed)
+		if replay == null or time < float(replay.get("time", INF)):
 			Storage.save_replay(seed, Replay.make_replay(seed, Replay.decode_steps(str(steps)), time))
 
 
@@ -2062,11 +2073,28 @@ func _flush_queue() -> void:
 # The real runs for a track, as the server last returned them, mapped to the shape
 # the board merge wants. Empty when the server has not answered for this track.
 func _reals_for(seed: int, mode: String = "speedrun") -> Array:
-	if board_reals_seed != seed or board_reals_mode != mode:
-		return []
+	var key := Vector2i(seed, int(mode == "endless"))
+	var entry: Dictionary = _board_cache.get(key, {})
+	return entry["rows"] if entry.get("account") == Account.current_user_id() else []
+
+
+# Fetch a track's real runs and re-render whatever is showing them. Retrying a
+# race while its board is already loading shares the pending request.
+func _load_reals(seed: int, mode: String = "speedrun") -> void:
+	var user := Account.current_user_id()
+	var key := Vector2i(seed, int(mode == "endless"))
+	var request_key := "%s/%s/%d" % [user, mode, seed]
+	if _boards_loading.has(request_key):
+		return
+	_boards_loading[request_key] = true
+	var rows: Variant = await Api.fetch_board(seed, mode)
+	_boards_loading.erase(request_key)
+	if rows == null or Account.current_user_id() != user:
+		return
 	var out := []
-	for r in board_reals:
-		var row: Dictionary = r
+	for row in rows:
+		if not row is Dictionary:
+			continue
 		out.append({
 			"name": str(row.get("name", "")),
 			"time": float(row.get("time", 0.0)),
@@ -2075,28 +2103,18 @@ func _reals_for(seed: int, mode: String = "speedrun") -> Array:
 			"steps": row.get("steps"),
 			"you": bool(row.get("you", false)),
 		})
-	return out
-
-
-# Fetch a track's real runs and re-render whatever is showing them. Called after a
-# run is uploaded and whenever the board is opened.
-func _load_reals(seed: int, mode: String = "speedrun") -> void:
-	var rows: Variant = await Api.fetch_board(seed, mode)
-	if rows == null:
-		return
-	board_reals = rows
-	board_reals_seed = seed
-	board_reals_mode = mode
+	_board_cache[key] = {"account": user, "rows": out}
 	# A live run's PB/WR marks depend on this data, so refresh them as soon as the
 	# board arrives rather than waiting for the next run.
-	if game != null and game.seed_num == seed and game.mode == mode:
+	if game != null and game.seed_num == seed and game.mode == mode and game.state == "running":
 		_refresh_run_marks()
-		if game.state == "running":
-			_update_hud_marks()
+		_update_hud_marks()
 	# The player may have moved on while that was in flight, in which case there is
 	# nothing on screen to re-render.
 	if overlay == "board" and board_seed == seed and board_mode == mode:
 		_render_board()
+	if mode == "speedrun":
+		_refresh_finish_rank(seed)
 
 
 # =============================================================================
@@ -2111,7 +2129,7 @@ func _build_dead() -> void:
 	col.add_child(dead_dist)
 	dead_sub = _label("", 16)
 	col.add_child(dead_sub)
-	col.add_child(_primary_button("Try again", func(): _start_run(game.seed_num)))
+	col.add_child(_primary_button("Try again", _retry_run))
 	col.add_child(_button("Leaderboard", func(): _show_leaderboard(game.seed_num)))
 	col.add_child(_button("Main menu", _to_menu))
 
@@ -2145,7 +2163,7 @@ func _build_finish() -> void:
 	row.add_child(btn_finish_wr)
 	btn_finish_lb = _button("Leaderboard", func(): _show_leaderboard(game.seed_num))
 	col.add_child(btn_finish_lb)
-	col.add_child(_primary_button("Run it again", func(): _start_run(game.seed_num)))
+	col.add_child(_primary_button("Run it again", _retry_run))
 	col.add_child(_button("Main menu", _to_menu))
 
 
@@ -2218,12 +2236,8 @@ func _tutorial_back() -> void:
 
 func _build_pause() -> void:
 	var col := _new_overlay("pause", "Paused", 0.45)
-	col.add_child(_primary_button("Resume", func():
-		_hide_overlays()
-		audio.pause_all(false)
-		game.state = "running"
-		_show_round_button(not game.is_replay())))
-	col.add_child(_button("Restart run", func(): _start_run(game.seed_num)))
+	col.add_child(_primary_button("Resume", _resume_run))
+	col.add_child(_button("Restart run", _restart_paused))
 	col.add_child(_button("Main menu", _to_menu))
 
 
@@ -2232,6 +2246,7 @@ func _build_pause() -> void:
 # =============================================================================
 
 func _to_menu() -> void:
+	_drift_sources.clear()
 	_end_watching()
 	if game.renderer != null:
 		game.renderer.clear_fx()
@@ -2247,14 +2262,15 @@ func _to_menu() -> void:
 	_show_only("menu")
 
 
-func _start_run(seed: int) -> void:
+func _start_run(seed: int, mode: String = "") -> void:
+	_drift_sources.clear()
 	_end_watching()
 	_hide_overlays()
 	if game.renderer != null:
 		game.renderer.clear_fx()
 	audio.pause_all(false)
 	audio.music("music_race")
-	game.load_track(seed, menu_mode)
+	game.load_track(seed, menu_mode if mode == "" else mode)
 	var daily := Daily.is_daily(seed)
 	if daily:
 		Storage.add_attempt(seed)
@@ -2262,9 +2278,11 @@ func _start_run(seed: int) -> void:
 	_hud_reset()
 	# Fetch the board in the background so the WR mark can appear during the run.
 	# A custom track and a daily challenge are local-only and have no board.
-	if not daily and not CustomTracks.has(seed):
-		_load_reals(seed, menu_mode)
-	hint_label.visible = true
+	if not daily and not CustomTracks.has(game.seed_num):
+		_load_reals(game.seed_num, game.mode)
+	hint_label.text = "Hold to swing · release to sling" if DisplayServer.is_touchscreen_available() \
+		else "Hold %s or click · release to sling" % _key_name(input_key)
+	hint_label.visible = not game.track.fillets.is_empty()
 	_show_round_button(true)
 	game.start()
 
@@ -2272,19 +2290,20 @@ func _start_run(seed: int) -> void:
 func _apply_ghost(seed: int) -> void:
 	# The only ghost is your own best run: it is a replay you own, so it needs no
 	# server and no invented racer.
-	if menu_mode != "speedrun" or ghost_mode != "self":
+	if game.mode != "speedrun" or ghost_mode != "self":
 		return
 	game.set_ghost_self(seed)
 
 
 func _watch_own_replay(seed: int) -> void:
-	if Storage.get_replay(seed) == null:
+	var replay: Variant = Storage.get_replay(seed)
+	if replay == null:
 		return
-	var best: Variant = Storage.get_best_time(seed)
+	var best := float(replay.get("time", 0.0))
 	watching = {
-		"kind": "self", "seed": seed, "name": null, "time": float(best),
+		"kind": "self", "seed": seed, "name": null, "time": best,
 		"label": "%s's best" % _player_name(), "tag": "Your best run",
-		"sub": "%s \u00b7 %s" % [_seed_name(seed), _fmt_time(float(best))],
+		"sub": "%s \u00b7 %s" % [_seed_name(seed), _fmt_time(best)],
 	}
 	_hide_overlays()
 	audio.pause_all(false)
@@ -2295,7 +2314,7 @@ func _watch_own_replay(seed: int) -> void:
 	_hud_reset()
 	hint_label.visible = false
 	_show_round_button(false)
-	_show_watch_badge("Watching your best \u00b7 %s" % _fmt_time(float(best)))
+	_show_watch_badge("Watching your best \u00b7 %s" % _fmt_time(best))
 	game.start()
 
 
@@ -2352,6 +2371,8 @@ func _on_sfx(name: String) -> void:
 
 
 func _on_game_change(extra: Dictionary) -> void:
+	if bool(extra.get("died", false)) or bool(extra.get("finished", false)):
+		_drift_sources.clear()
 	if game.is_replay():
 		if bool(extra.get("died", false)):
 			audio.play("crash")
@@ -2457,6 +2478,9 @@ func _submit_endless(seed: int) -> void:
 func _submit_queued(seed: int) -> void:
 	await Api.flush()
 	await _load_reals(seed)
+
+
+func _refresh_finish_rank(seed: int) -> void:
 	if overlay != "finish" or game.seed_num != seed:
 		return
 	var best: Variant = Storage.get_best_time(seed)
@@ -2477,25 +2501,22 @@ func _submit_queued(seed: int) -> void:
 
 func _on_tick() -> void:
 	if game.is_replay():
-		hud_mode.text = "REPLAY"
 		hud_dist.text = _fmt_time(game.run_time())
-		hud_sub.text = "%s \u00b7 Track %d" % [str(watching["label"]), game.seed_num] \
-			if watching != null else "replay \u00b7 Track %d" % game.seed_num
-		hud_pb_delta.visible = false
-		hud_wr_delta.visible = false
-		return
-	if game.mode == "speedrun":
-		hud_mode.text = "CUSTOM \u00b7 SPEEDRUN" if CustomTracks.has(game.seed_num) else "SPEEDRUN \u00b7 TRACK %d" % game.seed_num
+	elif game.mode == "speedrun":
 		hud_dist.text = _fmt_time(game.run_time())
-		var best: Variant = game.record_time()
-		var corners := game.track.fillets.size() if game.track != null else 0
-		var extra := " \u00b7 corner %d/%d" % [clampi(game.car.corner, 0, corners), corners]
-		hud_sub.text = ("best --" if best == null else "best %s" % _fmt_time(float(best))) + extra + _speed_tag()
+		var progress := ""
+		var turns := game.track.fillets.size()
+		if turns > 0:
+			var cleared := game.car.corner
+			if game.car.s >= float(game.track.fillets[cleared]["s1"]):
+				cleared += 1
+			progress = " · %d/%d turns" % [cleared, turns]
+		hud_sub.text = ("best --" if run_pb_time == null else "best %s" % _fmt_time(float(run_pb_time))) + progress + _speed_tag()
 	else:
-		hud_mode.text = "ENDLESS"
-		hud_dist.text = _fmt_dist(game.metres())
+		var metres := game.metres()
+		hud_dist.text = _fmt_dist(metres)
 		hud_sub.text = "best %s \u00b7 %d corners%s" % [
-			_fmt_dist(maxf(float(game.record_dist()), game.metres())),
+			_fmt_dist(maxf(float(run_pb_dist) if run_pb_dist != null else 0.0, metres)),
 			game.car.grabbed,
 			_speed_tag(),
 		]
@@ -2525,16 +2546,15 @@ func _hud_reset() -> void:
 			var mod := str(Daily.challenge_for_seed(game.seed_num)["modifier"])
 			hud_mode.text = "DAILY \u00b7 %s" % Daily.modifier_label(mod).to_upper()
 		elif CustomTracks.has(game.seed_num):
-			hud_mode.text = "CUSTOM \u00b7 SPEEDRUN"
+			hud_mode.text = "CUSTOM · %s" % CustomTracks.display_name(game.seed_num)
 		else:
 			hud_mode.text = "SPEEDRUN \u00b7 TRACK %d" % game.seed_num
 		hud_dist.text = "0.000s"
-		var best: Variant = Storage.get_best_time(game.seed_num)
-		hud_sub.text = "best --" if best == null else "best %s" % _fmt_time(float(best))
+		hud_sub.text = "best --" if run_pb_time == null else "best %s" % _fmt_time(float(run_pb_time))
 	else:
 		hud_mode.text = "ENDLESS"
 		hud_dist.text = "0 m"
-		hud_sub.text = "best %s" % _fmt_dist(float(Storage.get_record(game.seed_num)["dist"]))
+		hud_sub.text = "best %s" % _fmt_dist(float(run_pb_dist) if run_pb_dist != null else 0.0)
 	_update_hud_marks()
 
 
@@ -2614,10 +2634,29 @@ func _set_delta(l: Label, prefix: String, now: float, ref: Variant, lower_is_bet
 
 func _on_pause() -> void:
 	if game.state == "running":
+		_drift_sources.clear()
+		game.set_held(false)
 		game.state = "paused"
+		game.renderer.snap_pose()
 		audio.pause_all(true)
 		_show_only("pause")
 		_show_round_button(false)
+
+
+func _resume_run() -> void:
+	_hide_overlays()
+	audio.pause_all(false)
+	game.state = "running"
+	_show_round_button(not game.is_replay())
+
+
+func _restart_paused() -> void:
+	if not game.is_replay():
+		_retry_run()
+	elif watching != null and watching["kind"] == "self":
+		_watch_own_replay(game.seed_num)
+	elif watching != null:
+		_watch_steps(game.seed_num, watching["steps"], watching["name"], watching["time"])
 
 
 # The pause key is a toggle: pause a running run, resume a paused one.
@@ -2625,16 +2664,17 @@ func _toggle_pause() -> void:
 	if overlay == "" and game.state == "running":
 		_on_pause()
 	elif overlay == "pause":
-		_hide_overlays()
-		audio.pause_all(false)
-		game.state = "running"
-		_show_round_button(not game.is_replay())
+		_resume_run()
 
 
 func _on_restart_round() -> void:
 	if game.is_replay():
 		return
-	_start_run(game.seed_num)
+	_retry_run()
+
+
+func _retry_run() -> void:
+	_start_run(game.seed_num, game.mode)
 
 
 # =============================================================================
@@ -2644,6 +2684,8 @@ func _on_restart_round() -> void:
 func _notification(what: int) -> void:
 	match what:
 		NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED:
+			if editor != null and editor.visible:
+				editor.persist()
 			# Losing the tab/window mid-run must never cost a run. A replay can
 			# keep playing; it is not the player's score.
 			if game != null and game.state == "running" and not game.is_replay():
@@ -2663,10 +2705,7 @@ func _on_back_request() -> void:
 		_on_editor_closed()
 		return
 	if overlay == "pause":
-		_hide_overlays()
-		audio.pause_all(false)
-		game.state = "running"
-		_show_round_button(not game.is_replay())
+		_resume_run()
 		return
 	if overlay == "tutorial":
 		_tutorial_back()
@@ -2684,6 +2723,25 @@ func _on_back_request() -> void:
 # =============================================================================
 # Input: one button, anywhere that is not a control
 # =============================================================================
+
+func _drift_source(event: InputEvent) -> String:
+	if event is InputEventScreenTouch:
+		return "touch:%d" % event.index
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.device != InputEvent.DEVICE_ID_EMULATION:
+		return "mouse"
+	if event is InputEventKey and (event.keycode == input_key or event.keycode == KEY_UP):
+		return "key:%d" % event.keycode
+	return ""
+
+
+# A press must miss the UI to start drifting. Read its release before the UI
+# can consume it, even if the pointer ends up over a button.
+func _input(event: InputEvent) -> void:
+	if _drift_sources.is_empty() or event.is_pressed():
+		return
+	if _drift_sources.erase(_drift_source(event)):
+		game.set_held(not _drift_sources.is_empty())
+
 
 func _unhandled_input(event: InputEvent) -> void:
 	# The track editor and the prompt dialog are modal: while either is up, a tap or a
@@ -2703,7 +2761,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == reset_key:
 		var over := overlay == "dead" or overlay == "finish"
 		if not game.is_replay() and ((overlay == "" and game.state == "running") or over):
-			_start_run(game.seed_num)
+			_retry_run()
 		get_viewport().set_input_as_handled()
 		return
 	# The pause key toggles the pause card: it pauses a run in progress, and resumes
@@ -2713,29 +2771,23 @@ func _unhandled_input(event: InputEvent) -> void:
 		_toggle_pause()
 		get_viewport().set_input_as_handled()
 		return
-	var down := false
-	var up := false
+	if overlay != "" or game.is_replay() or not event.is_pressed() or event.is_echo():
+		return
+	var source := _drift_source(event)
+	if source == "":
+		return
 	if event is InputEventScreenTouch:
-		down = event.pressed
-		up = not event.pressed
-	elif event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
-		down = event.pressed
-		up = not event.pressed
-	elif event is InputEventKey and (event.keycode == input_key or event.keycode == KEY_UP):
-		down = event.pressed
-		up = not event.pressed
-	if not down and not up:
-		return
-	if overlay != "" or game.is_replay():
-		return
-	if game.state == "dead" or game.state == "finished":
-		return
+		# The original touch can arrive before the emulated mouse press that
+		# activates a HUD button.
+		for button in [btn_pause, btn_restart_round]:
+			if button.is_visible_in_tree() and button.get_global_rect().has_point(event.position):
+				return
 	if game.state == "ready":
-		_start_run(game.seed_num)
-	if down:
+		_retry_run()
+	if game.state == "running":
+		_drift_sources[source] = true
 		game.set_held(true)
-	elif up:
-		game.set_held(false)
+		get_viewport().set_input_as_handled()
 
 
 # =============================================================================

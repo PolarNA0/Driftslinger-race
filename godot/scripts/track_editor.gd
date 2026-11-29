@@ -59,9 +59,13 @@ var _ground_labels := []
 var _road_hex: LineEdit
 var _ground_hex: LineEdit
 var _syncing := false
+var _save_timer: Timer
+var _ops_dirty := false
+var _theme_dirty := false
 
 
 func open_for(p_app, p_id: int) -> void:
+	persist()
 	app = p_app
 	id = p_id
 	var t: Variant = CustomTracks.get_track(id)
@@ -86,6 +90,11 @@ func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	visible = false
+	_save_timer = Timer.new()
+	_save_timer.one_shot = true
+	_save_timer.wait_time = 0.25
+	_save_timer.timeout.connect(persist)
+	add_child(_save_timer)
 
 	var bg := ColorRect.new()
 	bg.color = UiTheme.BG
@@ -623,25 +632,36 @@ func _undo_last() -> void:
 
 # A change that has to redraw the palette and the map (a piece added or removed).
 func _commit() -> void:
-	CustomTracks.update(id, ops)
-	changed.emit()
+	_ops_dirty = true
+	persist()
 	_rebuild()
 
 
 # A change that only needs the model, the map and the readouts refreshed - used
 # while a slider is being dragged, so the control under the finger is never
 # destroyed and the drag keeps working.
-func _apply_live(i: int) -> void:
-	CustomTracks.update(id, ops)
+func _apply_live(_i: int) -> void:
+	_ops_dirty = true
+	if _save_timer != null:
+		_save_timer.start()
 	if preview != null:
 		preview.rebuild(ops)
 		preview.selected = selected
 	_refresh_status()
-	# Deliberately no `changed.emit()` here. It is emitted while a slider is being
-	# dragged, and its listener rebuilds the menu's custom-track list - up to 100
-	# buttons, each re-validated - which at 60fps made the editor seize. Nothing that
-	# list shows (the name, the corner count) changes as a length slider moves, so the
-	# list is refreshed on `_commit` instead, when the edit is finished.
+
+
+func persist() -> void:
+	if _save_timer != null:
+		_save_timer.stop()
+	if not _ops_dirty and not _theme_dirty:
+		return
+	if _ops_dirty:
+		CustomTracks.update(id, ops)
+	if _theme_dirty:
+		CustomTracks.set_theme(id, str(palette["road"]), str(palette["ground"]))
+	_ops_dirty = false
+	_theme_dirty = false
+	changed.emit()
 
 
 func _refresh_status() -> void:
@@ -794,7 +814,7 @@ func _color_section(title: String, key: String) -> Control:
 		slider.value = float(_channel(key, i))
 		slider.custom_minimum_size = Vector2(0, 34)
 		slider.value_changed.connect(func(v): _set_channel(key, i, v))
-		slider.drag_ended.connect(func(_changed): _persist_theme())
+		slider.drag_ended.connect(func(_changed): persist())
 		row.add_child(slider)
 		box.add_child(row)
 		sliders.append(slider)
@@ -834,7 +854,7 @@ func _set_hex(key: String, text: String) -> void:
 		return
 	palette[key] = v.to_upper()
 	_apply_theme_live()
-	_persist_theme()
+	persist()
 
 
 func _is_hex(v: String) -> bool:
@@ -847,6 +867,9 @@ func _is_hex(v: String) -> bool:
 # Refresh every control and the map from `palette`, without touching storage - used
 # on each slider tick, so a drag never writes the file per frame.
 func _apply_theme_live() -> void:
+	_theme_dirty = true
+	if _save_timer != null:
+		_save_timer.start()
 	if preview != null:
 		preview.palette = palette
 		preview.queue_redraw()
@@ -854,12 +877,6 @@ func _apply_theme_live() -> void:
 		_swatch.color = Color(str(palette["road"]))
 	_sync_color("road")
 	_sync_color("ground")
-	_refresh_status()
-	changed.emit()
-
-
-func _persist_theme() -> void:
-	CustomTracks.set_theme(id, str(palette["road"]), str(palette["ground"]))
 
 
 func _sync_color(key: String) -> void:
@@ -906,7 +923,7 @@ func _apply_preset(preset: Dictionary) -> void:
 	palette["road"] = str(preset["road"])
 	palette["ground"] = str(preset["ground"])
 	_apply_theme_live()
-	_persist_theme()
+	persist()
 	_open_look()
 
 
@@ -1009,14 +1026,11 @@ func _slider_row(label: String, value: float, lo: float, hi: float, step: float,
 	slider.value_changed.connect(func(v):
 		val.text = "%d" % roundi(v)
 		cb.call(v))
-	# The live callback only repaints (see `_apply_live`); the menu's list is refreshed
-	# once here, when the finger lets go, so dragging a slider cannot rebuild it per frame.
-	slider.drag_ended.connect(func(_changed: bool): changed.emit())
+	slider.drag_ended.connect(func(_changed: bool): persist())
 	box.add_child(slider)
 	return box
 
 
 func _on_close() -> void:
-	CustomTracks.update(id, ops)
-	CustomTracks.set_theme(id, str(palette.get("road", "")), str(palette.get("ground", "")))
+	persist()
 	closed.emit()

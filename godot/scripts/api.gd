@@ -17,6 +17,7 @@ class_name Api
 const QUEUE_NAME := "queue.v2"
 const CLIENT_NAME := "clientId.v1"
 const MAX_QUEUE := 50
+static var _flushing := false
 
 
 static func _queue_path() -> String:
@@ -52,31 +53,29 @@ static func read_queue() -> Array:
 	var f := FileAccess.open(_queue_path(), FileAccess.READ)
 	if f == null:
 		return []
-	var parsed: Variant = JSON.parse_string(f.get_as_text())
+	var json := JSON.new()
+	var ok := json.parse(f.get_as_text()) == OK
 	f.close()
-	return parsed if parsed is Array else []
+	if not ok or not json.data is Array:
+		return []
+	return (json.data as Array).filter(func(entry): return entry is Dictionary and entry.has("track"))
 
 
-static func _write_queue(q: Array) -> void:
-	var f := FileAccess.open(_queue_path(), FileAccess.WRITE)
-	if f == null:
-		return
-	var trimmed := q
-	if trimmed.size() > MAX_QUEUE:
-		trimmed = trimmed.slice(trimmed.size() - MAX_QUEUE, trimmed.size())
-	f.store_string(JSON.stringify(trimmed))
-	f.close()
+static func _write_queue(q: Array) -> bool:
+	var first := maxi(0, q.size() - MAX_QUEUE)
+	return Storage._write_text(_queue_path(), JSON.stringify(q.slice(first)))
 
 
 # Queue a finished run. Always succeeds - uploading is not the player's problem.
 static func enqueue(track: int, steps: String, name: String) -> int:
+	var owner := Account.current_user_id()
 	var q := []
 	for e in read_queue():
 		var entry: Dictionary = e
 		if str(entry.get("mode", "speedrun")) != "speedrun":
 			q.append(entry)
 			continue
-		if int(entry.get("track", -1)) == track and str(entry.get("steps", "")) == steps:
+		if str(entry.get("owner", "")) == owner and int(entry.get("track", -1)) == track and str(entry.get("steps", "")) == steps:
 			continue
 		q.append(entry)
 	q.append({
@@ -84,6 +83,7 @@ static func enqueue(track: int, steps: String, name: String) -> int:
 		"track": track,
 		"steps": steps,
 		"name": name,
+		"owner": owner,
 		"at": int(Time.get_unix_time_from_system() * 1000.0),
 	})
 	_write_queue(q)
@@ -93,11 +93,12 @@ static func enqueue(track: int, steps: String, name: String) -> int:
 # Queue a finished endless run. The score is a distance, so the queue keeps only
 # the furthest for the seed: a later shorter run must not overwrite a better one.
 static func enqueue_endless(seed: int, metres: float, name: String) -> int:
+	var owner := Account.current_user_id()
 	var q := []
 	var best := metres
 	for e in read_queue():
 		var entry: Dictionary = e
-		if str(entry.get("mode", "speedrun")) == "endless" and int(entry.get("track", -1)) == seed:
+		if str(entry.get("mode", "speedrun")) == "endless" and int(entry.get("track", -1)) == seed and str(entry.get("owner", "")) == owner:
 			best = maxf(best, float(entry.get("metres", 0.0)))
 			continue
 		q.append(entry)
@@ -106,6 +107,7 @@ static func enqueue_endless(seed: int, metres: float, name: String) -> int:
 		"track": seed,
 		"metres": best,
 		"name": name,
+		"owner": owner,
 		"at": int(Time.get_unix_time_from_system() * 1000.0),
 	})
 	_write_queue(q)
@@ -117,11 +119,11 @@ static func queue_length() -> int:
 
 
 # Send one queued entry. Returns {drop}, {retry} or {ok, body}.
-static func _post(entry: Dictionary) -> Dictionary:
+static func _post(entry: Dictionary, user_id: String) -> Dictionary:
 	var token: String = await Account.auth_token()
 	# A guest cannot upload: the run has no account to belong to. Keep it queued
 	# rather than dropping it, so signing in later sends it.
-	if token == "":
+	if token == "" or Account.current_user_id() != user_id:
 		return {"retry": true}
 
 	var payload := {"track": int(entry["track"])}
@@ -129,7 +131,7 @@ static func _post(entry: Dictionary) -> Dictionary:
 		payload["mode"] = "endless"
 		payload["metres"] = float(entry.get("metres", 0.0))
 	else:
-		payload["steps"] = str(entry["steps"])
+		payload["steps"] = str(entry.get("steps", ""))
 
 	var res: Dictionary = await Net.shared().post_json(
 		NetConfig.function_endpoint("run"),
@@ -155,24 +157,38 @@ static func _post(entry: Dictionary) -> Dictionary:
 # Try to send everything queued. Returns the last successful result, so the
 # caller can show "you are #12" once the run lands. Runs are sent oldest first.
 static func flush() -> Variant:
-	var q := read_queue()
-	if q.is_empty():
+	var user_id := Account.current_user_id()
+	if _flushing or user_id == "":
 		return null
-	var keep := []
+	_flushing = true
 	var last: Variant = null
-	for e in q:
-		var entry: Dictionary = e
-		var r: Dictionary = await _post(entry)
-		if bool(r.get("drop", false)):
-			continue
+	while Account.current_user_id() == user_id:
+		var entry := {}
+		for pending in read_queue():
+			var owner := str(pending.get("owner", ""))
+			if owner == "" or owner == user_id:
+				entry = pending
+				break
+		if entry.is_empty():
+			break
+		var r: Dictionary = await _post(entry, user_id)
 		if bool(r.get("retry", false)):
-			keep.append(entry)
-			continue
-		var body: Variant = r.get("body")
-		var merged: Dictionary = body if body is Dictionary else {}
-		merged["track"] = int(entry["track"])
-		last = merged
-	_write_queue(keep)
+			break
+		# A finish can enqueue or replace an entry while this request is in flight.
+		# Remove only the exact entry that was just acknowledged or rejected.
+		var current := read_queue()
+		var index := current.find(entry)
+		if index >= 0:
+			current.remove_at(index)
+			if not _write_queue(current):
+				break
+		if bool(r.get("ok", false)):
+			var body: Variant = r.get("body")
+			var merged: Dictionary = body if body is Dictionary else {}
+			merged["track"] = int(entry["track"])
+			merged["mode"] = str(entry.get("mode", "speedrun"))
+			last = merged
+	_flushing = false
 	return last
 
 

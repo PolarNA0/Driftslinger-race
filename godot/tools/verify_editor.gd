@@ -182,6 +182,13 @@ func _init() -> void:
 	print("  a finish line alone is a playable track: %s" % ("OK" if ol_ok else "FAIL"))
 	pass_all = ol_ok and pass_all
 	pass_all = _drivable(one_line, "finish only") and pass_all
+	var straight_car := Car.new()
+	straight_car.reset(Track.new(0, CustomTracks.opts(one_line)))
+	for i in range(1400):
+		straight_car.step(DT, true)
+	var held_finish := straight_car.finished and straight_car.grabbed == 0
+	print("  holding on a track without pillars reaches the finish: %s" % ("OK" if held_finish else "FAIL"))
+	pass_all = held_finish and pass_all
 	# One corner and a finish is also a whole track: the corner is optional, not a
 	# prerequisite.
 	var one_corner := [
@@ -391,6 +398,11 @@ func _init() -> void:
 	var quiet: bool = fire[0] == 0
 	print("  10 live slider values rebuild the list 0 times: %d %s" % [fire[0], "OK" if quiet else "FAIL"])
 	pass_all = quiet and pass_all
+	probe.persist()
+	var saved: Dictionary = CustomTracks.get_track(probe.id)
+	var persisted: bool = fire[0] == 1 and is_equal_approx(float(saved["ops"][0]["len"]), 240.0)
+	print("  the editor saves the final slider value once: %s" % ("OK" if persisted else "FAIL"))
+	pass_all = persisted and pass_all
 	probe.free()
 
 	print("== the preview camera ==")
@@ -465,6 +477,16 @@ func _init() -> void:
 	print("  a bend draws no pole on the map (poles=%d): %s"
 		% [bend_pv._poles.size(), "OK" if bend_no_pole else "FAIL"])
 	pass_all = bend_no_pole and pass_all
+	bend_pv.rebuild([
+		CustomTracks.make_bend(90),
+		CustomTracks.make_corner(-90),
+		CustomTracks.make_finish(),
+	])
+	var pole_x := float(bend_pv._poles[0]["x"])
+	var corner_centre: Vector2 = bend_pv._track.fillets[1]["c"]
+	var mixed_pole := bend_pv._poles.size() == 1 and is_equal_approx(pole_x, corner_centre.x)
+	print("  a corner after a bend keeps its own pillar: %s" % ("OK" if mixed_pole else "FAIL"))
+	pass_all = mixed_pole and pass_all
 	bend_pv.free()
 	# A palette tile must place exactly the piece it draws. The tile carries a signed
 	# angle and the op has to use that sign: a left tile that placed a right turn, or a

@@ -105,6 +105,7 @@ func centre_on_road_start() -> void:
 # first, then one span per op), so a tap on the map can name the piece under it.
 func _collect() -> void:
         var s := CustomTracks.LEAD_IN
+        var fillet_index := 0
         for i in range(ops.size()):
                 var p: Dictionary = ops[i]
                 var ln := 0.0
@@ -116,12 +117,15 @@ func _collect() -> void:
                         ln = float(p["r"]) * absf(deg_to_rad(float(p["deg"])))
                         # A bend has no pillar, so there is nothing to draw at its centre.
                         if CustomTracks.has_pillar(p):
-                                var f: Dictionary = _track.fillets[_poles.size()]
+                                var f: Dictionary = _track.fillets[fillet_index]
                                 _poles.append({"op": i, "x": f["c"].x, "y": f["c"].y})
+                        fillet_index += 1
                 else:
                         ln = float(p["len"])
                 var mid := _track.point_at(s + ln * 0.5)
                 _spans.append({"op": i, "s0": s, "s1": s + ln, "cx": float(mid["x"]), "cy": float(mid["y"])})
+                if CustomTracks.is_finish(p):
+                        break
                 s += ln
 
 

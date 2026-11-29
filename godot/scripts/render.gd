@@ -16,6 +16,9 @@ const ROAD_W_FRAC := 0.358
 # the phone look is unchanged.
 const MIN_WORLD_H := 500.0
 const CAR_ANCHOR := 0.55
+const ROAD_BACK := 120
+const ROAD_AHEAD := 220
+const ROAD_BUFFER := 48
 
 # One theme per road. Road is always darker than the ground, or the ribbon
 # vanishes into the background.
@@ -63,6 +66,22 @@ var _w := 420.0
 var _h := 820.0
 var _anchor_y := 451.0
 var _scale := 1.6
+var _view_angle := 0.0
+var _world_to_screen := Transform2D.IDENTITY
+var _player_pose := Vector3.ZERO
+var _ghost_pose := Vector3.ZERO
+var _prior_camera := Vector3.ZERO
+var _prior_player := Vector3.ZERO
+var _prior_ghost := Vector3.ZERO
+var _interpolating := false
+
+var _mesh_track: Track
+var _mesh_lo := 0
+var _mesh_hi := -1
+var _road_colors := {}
+var _road_bands: Array[PackedVector2Array] = []
+var _road_tints: Array[PackedColorArray] = []
+var _road_indices := PackedInt32Array()
 
 var _sprites := {}
 
@@ -89,12 +108,29 @@ var _shake_off := Vector2.ZERO
 
 
 func _to_screen(wx: float, wy: float) -> Vector2:
-	var th := -PI / 2.0 - cam_angle
-	var c := cos(th)
-	var s := sin(th)
-	var dx := wx - cam_x
-	var dy := wy - cam_y
-	return Vector2(_w / 2.0 + (dx * c - dy * s) * _scale, _anchor_y + (dx * s + dy * c) * _scale) + _shake_off
+	return _world_to_screen * Vector2(wx, wy)
+
+
+func _pose(car: Car) -> Vector3:
+	return Vector3(car.x, car.y, car.angle) if car != null else Vector3.ZERO
+
+
+func _blend_pose(from: Vector3, to: Vector3, weight: float) -> Vector3:
+	return Vector3(lerpf(from.x, to.x, weight), lerpf(from.y, to.y, weight), lerp_angle(from.z, to.z, weight))
+
+
+# Rendering interpolates between physics updates. Input, collisions and replay
+# timing still use the exact fixed-step state in Game and Car.
+func begin_tick() -> void:
+	_prior_camera = Vector3(cam_x, cam_y, cam_angle)
+	_prior_player = _pose(car_ref)
+	_prior_ghost = _pose(ghost_car)
+	_interpolating = true
+
+
+func snap_pose() -> void:
+	_interpolating = false
+	queue_redraw()
 
 
 func flash_hit(amount: float) -> void:
@@ -116,18 +152,19 @@ func zoom_pulse(amount: float) -> void:
 
 
 func _ready() -> void:
-	# Re-draw every frame; the scene is cheap and always moving.
-	set_process(true)
+	get_viewport().size_changed.connect(queue_redraw)
 
 
 func _process(delta: float) -> void:
+	var animate := _interpolating or shake > 0.0 or flash > 0.0 or pulse > 0.0
 	if shake > 0.0:
 		shake = maxf(0.0, shake - delta * 60.0)
 	if flash > 0.0:
 		flash = maxf(0.0, flash - delta * 2.8)
 	if pulse > 0.0:
 		pulse = maxf(0.0, pulse - delta * 0.18)
-	queue_redraw()
+	if animate:
+		queue_redraw()
 
 
 func _draw() -> void:
@@ -142,7 +179,19 @@ func _draw() -> void:
 	# keeps enough road ahead of the car to play, instead of a screen full of tarmac.
 	_scale = minf((_w * ROAD_W_FRAC) / (2.0 * Cfg.ROAD_HALF_WIDTH), _h / MIN_WORLD_H)
 	_scale *= 1.0 + pulse
-	_shake_off = Vector2(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * shake * 0.6
+	_shake_off = Vector2(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * shake * 0.6 if shake > 0.0 else Vector2.ZERO
+	var camera := Vector3(cam_x, cam_y, cam_angle)
+	_player_pose = _pose(car_ref)
+	_ghost_pose = _pose(ghost_car)
+	if _interpolating:
+		var weight := clampf(Engine.get_physics_interpolation_fraction(), 0.0, 1.0)
+		camera = _blend_pose(_prior_camera, camera, weight)
+		_player_pose = _blend_pose(_prior_player, _player_pose, weight)
+		_ghost_pose = _blend_pose(_prior_ghost, _ghost_pose, weight)
+	_view_angle = camera.z
+	_world_to_screen = Transform2D(-PI / 2.0 - _view_angle, Vector2.ONE * _scale, 0.0, Vector2.ZERO)
+	_world_to_screen.origin = Vector2(_w / 2.0, _anchor_y) + _shake_off \
+		- _world_to_screen.basis_xform(Vector2(camera.x, camera.y))
 
 	var t := theme()
 	draw_rect(Rect2(Vector2(-40, -40), Vector2(_w + 80, _h + 80)), t["ground"])
@@ -156,75 +205,64 @@ func _draw() -> void:
 		draw_rect(Rect2(Vector2.ZERO, Vector2(_w, _h)), Color(1, 1, 1, flash))
 
 
-func _samples() -> Array:
-	var road: Array = track.road
-	var out := []
-	var lo: int = maxi(0, car_ref.hint - 120)
-	var hi: int = mini(road.size() - 1, car_ref.hint + 220)
-	var th := -PI / 2.0 - cam_angle
-	var c := cos(th)
-	var s := sin(th)
-	for i in range(lo, hi + 1):
-		var a: Vector2 = road[i]
-		var b: Vector2 = road[mini(road.size() - 1, i + 1)]
-		var d: Vector2 = road[maxi(0, i - 1)]
-		var dx := b.x - d.x
-		var dy := b.y - d.y
-		var l := sqrt(dx * dx + dy * dy)
-		if l == 0.0:
-			l = 1.0
-		var nx := -dy / l
-		var ny := dx / l
-		out.append({
-			"p": _to_screen(a.x, a.y),
-			"snx": nx * c - ny * s,
-			"sny": nx * s + ny * c,
-		})
-	return out
-
-
-# Fill a band of half-width `hw` either side of the centreline.
-#
-# Emitted as an explicit triangle list rather than one filled polygon. A road that
-# crosses itself (the hairpin/loop tracks 21-25) makes the single-outline band
-# self-intersecting, and Godot's ear-clip triangulation rejects that outright
-# ("Invalid polygon data, triangulation failed"), dropping the whole band for that
-# frame - the road visibly flashes as the car crosses its own path. Canvas fill()
-# in the JS build uses nonzero winding and never had the problem. Building the
-# quads ourselves skips triangulation entirely, so the overlap just overdraws.
-func _band(s: Array, hw: float, fill: Color) -> void:
-	if s.size() < 2:
-		return
-	var pts := PackedVector2Array()
-	for i in range(s.size() - 1):
-		var q0: Dictionary = s[i]
-		var q1: Dictionary = s[i + 1]
-		var n0 := Vector2(q0["snx"], q0["sny"]) * hw * _scale
-		var n1 := Vector2(q1["snx"], q1["sny"]) * hw * _scale
-		var a: Vector2 = q0["p"] + n0
-		var b: Vector2 = q1["p"] + n1
-		var c: Vector2 = q1["p"] - n1
-		var d: Vector2 = q0["p"] - n0
-		pts.append(a)
-		pts.append(b)
-		pts.append(c)
-		pts.append(a)
-		pts.append(c)
-		pts.append(d)
-	var cols := PackedColorArray()
-	cols.resize(pts.size())
-	cols.fill(fill)
-	RenderingServer.canvas_item_add_triangle_array(get_canvas_item(), PackedInt32Array(), pts, cols)
-
-
 func _draw_road(t: Dictionary) -> void:
-	var s := _samples()
-	if s.size() < 2:
+	var last := track.road.size() - 1
+	if last < 1:
 		return
-	# One dark slab with a faint lighter centre and a barely-there edge.
-	_band(s, Cfg.ROAD_HALF_WIDTH + 4.0, t["road"].darkened(0.14))
-	_band(s, Cfg.ROAD_HALF_WIDTH, t["road"])
-	_band(s, Cfg.ROAD_HALF_WIDTH * 0.42, t["stripe"])
+	var lo := maxi(0, car_ref.hint - ROAD_BACK)
+	var hi := mini(last, car_ref.hint + ROAD_AHEAD)
+	if track != _mesh_track or lo < _mesh_lo or hi > _mesh_hi or t != _road_colors:
+		_build_road_mesh(maxi(0, lo - ROAD_BUFFER), mini(last, hi + ROAD_BUFFER), t)
+	draw_set_transform_matrix(_world_to_screen)
+	for i in range(_road_bands.size()):
+		RenderingServer.canvas_item_add_triangle_array(get_canvas_item(), _road_indices, _road_bands[i], _road_tints[i])
+	draw_set_transform_matrix(Transform2D.IDENTITY)
+
+
+# Build indexed road strips in world space. The camera can move without
+# rebuilding them, and independent quads still draw through self-crossings.
+func _build_road_mesh(lo: int, hi: int, t: Dictionary) -> void:
+	_mesh_track = track
+	_mesh_lo = lo
+	_mesh_hi = hi
+	_road_colors = t
+	_road_bands.clear()
+	_road_tints.clear()
+	var sample_count := hi - lo + 1
+	var normals := PackedVector2Array()
+	normals.resize(sample_count)
+	_road_indices.resize((sample_count - 1) * 6)
+	var road := track.road
+	for i in range(sample_count):
+		var back: Vector2 = road[maxi(0, lo + i - 1)]
+		var ahead: Vector2 = road[mini(road.size() - 1, lo + i + 1)]
+		var tangent := (ahead - back).normalized()
+		normals[i] = Vector2(-tangent.y, tangent.x)
+		if i == sample_count - 1:
+			break
+		var vertex := i * 2
+		var index := i * 6
+		_road_indices[index] = vertex
+		_road_indices[index + 1] = vertex + 2
+		_road_indices[index + 2] = vertex + 3
+		_road_indices[index + 3] = vertex
+		_road_indices[index + 4] = vertex + 3
+		_road_indices[index + 5] = vertex + 1
+	var widths := [Cfg.ROAD_HALF_WIDTH + 4.0, Cfg.ROAD_HALF_WIDTH, Cfg.ROAD_HALF_WIDTH * 0.42]
+	var colors := [t["road"].darkened(0.14), t["road"], t["stripe"]]
+	for band in range(widths.size()):
+		var points := PackedVector2Array()
+		points.resize(sample_count * 2)
+		for i in range(sample_count):
+			var p: Vector2 = road[lo + i]
+			var edge := normals[i] * float(widths[band])
+			points[i * 2] = p + edge
+			points[i * 2 + 1] = p - edge
+		var tint := PackedColorArray()
+		tint.resize(points.size())
+		tint.fill(colors[band])
+		_road_bands.append(points)
+		_road_tints.append(tint)
 
 
 func _draw_finish() -> void:
@@ -284,19 +322,19 @@ func _draw_rope() -> void:
 		return
 	var f: Dictionary = track.fillets[car_ref.corner]
 	var c: Vector2 = f["c"]
-	var a := _to_screen(car_ref.x, car_ref.y)
+	var a := _to_screen(_player_pose.x, _player_pose.y)
 	var b := _to_screen(c.x, c.y)
 	draw_line(a, b, Color8(255, 255, 255), 2.5, true)
 
 
 func _draw_car() -> void:
-	_draw_car_body(car_ref.x, car_ref.y, car_ref.angle, 1.0)
+	_draw_car_body(_player_pose.x, _player_pose.y, _player_pose.z, 1.0)
 
 
 func _draw_ghost() -> void:
 	if ghost_car == null or not ghost_visible:
 		return
-	_draw_car_body(ghost_car.x, ghost_car.y, ghost_car.angle, 0.42)
+	_draw_car_body(_ghost_pose.x, _ghost_pose.y, _ghost_pose.z, 0.42)
 
 
 func _skin() -> Dictionary:
@@ -321,7 +359,7 @@ func _draw_car_sprite(cx: float, cy: float, cang: float, alpha: float, skin: Dic
 	var p := _to_screen(cx, cy)
 	# Adding a quarter turn here (as an earlier version did) left every sprite car
 	# broadside to its direction of travel; the art is already nose-up.
-	var rot := cang - cam_angle
+	var rot := cang - _view_angle
 	var tint := Color(1, 1, 1, alpha)
 	if alpha < 1.0:
 		tint = Color(skin["body"].r, skin["body"].g, skin["body"].b, alpha)

@@ -151,9 +151,9 @@ func step(dt: float, held: bool) -> void:
 
 
 func try_grab() -> bool:
-	var f := _fillet()
-	if spent_corners.has(corner):
+	if corner < 0 or spent_corners.has(corner):
 		return false
+	var f := _fillet()
 	# A bend has no pillar, so there is nothing here to catch. Its pivot is far outside
 	# `GRAB_RANGE` by construction (`CustomTracks.BEND_RADIUS`), so the distance test
 	# below would already refuse it; this states the intent rather than relying on the

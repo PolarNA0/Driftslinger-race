@@ -319,7 +319,11 @@ func extend_ahead(road_index: int) -> void:
 func project(x: float, y: float, hint: int = 0) -> Dictionary:
 	var lo := maxi(0, hint - 60)
 	var hi := mini(road.size() - 1, hint + 140)
-	var best: Variant = null
+	var best_i := -1
+	var best_d := INF
+	var best_t := 0.0
+	var best_x := 0.0
+	var best_y := 0.0
 	for i in range(lo, hi):
 		var a: Vector2 = road[i]
 		var b: Vector2 = road[i + 1]
@@ -333,14 +337,6 @@ func project(x: float, y: float, hint: int = 0) -> Dictionary:
 		var px := a.x + t * dx
 		var py := a.y + t * dy
 		var d := sqrt((x - px) * (x - px) + (y - py) * (y - py))
-		var cand := {
-			"d": d,
-			"s": float(rs[i]) + (float(rs[i + 1]) - float(rs[i])) * t,
-			"i": i, "x": px, "y": py,
-		}
-		if best == null:
-			best = cand
-			continue
 		# A tie only matters when the two samples are on *different branches* of the
 		# road (far apart in index) yet equally close in space. On an ordinary road
 		# the nearest sample is unique, so this never fires and the behaviour is
@@ -349,20 +345,33 @@ func project(x: float, y: float, hint: int = 0) -> Dictionary:
 		# space: both are correct, and the only sensible choice is to stay on the
 		# branch we were already following. Without it the road position hops to the
 		# far branch and jumps backwards.
-		if absi(int(cand["i"]) - int(best["i"])) > PROJECT_BRANCH and absf(float(cand["d"]) - float(best["d"])) < PROJECT_TIE:
-			if absi(int(cand["i"]) - hint) < absi(int(best["i"]) - hint):
-				best = cand
-		elif float(cand["d"]) < float(best["d"]):
-			best = cand
-	return best
+		var nearer := d < best_d
+		if best_i >= 0 and i - best_i > PROJECT_BRANCH and absf(d - best_d) < PROJECT_TIE:
+			nearer = absi(i - hint) < absi(best_i - hint)
+		if nearer:
+			best_i = i
+			best_d = d
+			best_t = t
+			best_x = px
+			best_y = py
+	return {
+		"d": best_d,
+		"s": float(rs[best_i]) + (float(rs[best_i + 1]) - float(rs[best_i])) * best_t,
+		"i": best_i, "x": best_x, "y": best_y,
+	}
 
 
 # The first corner whose arc has not finished by road position s.
 func fillet_at(s: float) -> int:
-	for k in range(fillets.size()):
-		if float(fillets[k]["s1"]) > s:
-			return k
-	return fillets.size() - 1
+	var lo := 0
+	var hi := fillets.size() - 1
+	while lo < hi:
+		var mid := (lo + hi) >> 1
+		if float(fillets[mid]["s1"]) <= s:
+			lo = mid + 1
+		else:
+			hi = mid
+	return mini(lo, hi)
 
 
 # Centreline point and heading at road position s.

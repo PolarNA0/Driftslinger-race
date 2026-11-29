@@ -54,7 +54,7 @@ var acc := 0.0
 var state := "ready"
 var steps := []
 
-var replay_steps: Variant = null
+var replay_steps := []
 var replay_index := 0
 
 var ghost_car: Car = null
@@ -67,6 +67,8 @@ var ghost_index := 0
 # time (endless), so it starts at zero instead of counting down from the record.
 var pace_s := {}
 var pace_t := {}
+var _pace_cache := {}
+var _track_opts := {}
 
 
 func _ready() -> void:
@@ -83,6 +85,7 @@ func load_track(p_seed: int, p_mode: String = "") -> void:
 	# passed seed is the speedrun track and is ignored in endless.
 	seed_num = ENDLESS_SEED if mode == "endless" else p_seed
 	var opts := {} if mode == "endless" else _opts_for(seed_num)
+	_track_opts = opts
 	track = Track.new(seed_num, opts) if not opts.is_empty() else Track.new(seed_num)
 	car = Car.new()
 	car.reset(track)
@@ -99,6 +102,9 @@ func load_track(p_seed: int, p_mode: String = "") -> void:
 	cam_x = car.x
 	cam_y = car.y
 	cam_angle = car.angle
+	_update_renderer_camera()
+	renderer.snap_pose()
+	held = false
 	acc = 0.0
 	steps = []
 	clear_ghost()
@@ -129,6 +135,7 @@ func set_ghost_self(p_seed: int) -> bool:
 	ghost_index = 0
 	renderer.ghost_car = gc
 	renderer.ghost_visible = true
+	renderer.snap_pose()
 	return true
 
 
@@ -139,6 +146,7 @@ func clear_ghost() -> void:
 	if renderer != null:
 		renderer.ghost_car = null
 		renderer.ghost_visible = false
+		renderer.queue_redraw()
 
 
 # Build a reference curve from a recorded button sequence. `name` is "pb" or
@@ -149,23 +157,37 @@ func set_pace(name: String, p_seed: int, steps_text: String) -> void:
 	clear_pace(name)
 	if steps_text == "":
 		return
-	var opts := _opts_for(p_seed)
-	var t := Track.new(p_seed, opts) if not opts.is_empty() else Track.new(p_seed)
+	var use_current := p_seed == seed_num and track != null and not track.endless
+	var opts := _track_opts if use_current else _opts_for(p_seed)
+	var cached: Dictionary = _pace_cache.get(name, {})
+	if cached.get("seed") == p_seed and cached.get("opts") == opts and cached.get("steps") == steps_text:
+		pace_s[name] = cached["positions"]
+		pace_t[name] = cached["times"]
+		return
+	var t := track if use_current else Track.new(p_seed, opts)
 	var c := Car.new()
 	c.reset(t)
-	var steps := Replay.decode_steps(steps_text)
-	var s_pts: Array = []
-	var t_pts: Array = []
-	for i in range(mini(steps.size(), 7200)):
-		c.step(FIXED_DT, bool(steps[i]))
-		s_pts.append(Vector2(c.s, c.time))
+	var input := Replay.decode_steps(steps_text.left(7200))
+	var s_pts := [Vector2(c.s, 0.0)]
+	var t_pts := [Vector2.ZERO]
+	for held_input in input:
+		c.step(FIXED_DT, held_input)
+		# Pace uses the first time a position was reached. Projection can move
+		# backwards near a crossing, so keep only new furthest positions.
+		if c.s > (s_pts.back() as Vector2).x:
+			s_pts.append(Vector2(c.s, c.time))
 		t_pts.append(Vector2(c.time, c.distance() / Cfg.PX_PER_METRE))
 		if c.finished or not c.alive:
 			break
-	if not c.finished or s_pts.is_empty():
-		return
+	if not c.finished:
+		s_pts.clear()
+		t_pts.clear()
 	pace_s[name] = s_pts
 	pace_t[name] = t_pts
+	_pace_cache[name] = {
+		"seed": p_seed, "opts": opts, "steps": steps_text,
+		"positions": s_pts, "times": t_pts,
+	}
 
 
 func clear_pace(name: String) -> void:
@@ -182,44 +204,32 @@ func clear_paces() -> void:
 # there is no usable replay for this mark, so the HUD hides the chip instead of
 # falling back to a final-time countdown.
 func pace_time_at(name: String, s: float) -> Variant:
-	if not pace_s.has(name):
-		return null
-	var pts: Array = pace_s[name]
-	if pts.is_empty():
-		return null
-	if s <= 0.0:
-		return 0.0
-	if s <= (pts[0] as Vector2).x:
-		return (pts[0] as Vector2).y
-	for i in range(1, pts.size()):
-		var b: Vector2 = pts[i]
-		if b.x >= s:
-			var a: Vector2 = pts[i - 1]
-			var span := b.x - a.x
-			var f := (s - a.x) / span if span > 0.0001 else 0.0
-			return lerpf(a.y, b.y, f)
-	return (pts[pts.size() - 1] as Vector2).y
+	return _pace_at(pace_s.get(name, []), s)
 
 
 # The reference distance at the player's elapsed time, for the endless HUD.
 func pace_distance_at(name: String, elapsed: float) -> Variant:
-	if not pace_t.has(name):
-		return null
-	var pts: Array = pace_t[name]
+	return _pace_at(pace_t.get(name, []), elapsed)
+
+
+func _pace_at(pts: Array, position: float) -> Variant:
 	if pts.is_empty():
 		return null
-	if elapsed <= 0.0:
+	if position <= 0.0:
 		return 0.0
-	if elapsed <= (pts[0] as Vector2).x:
-		return (pts[0] as Vector2).y
-	for i in range(1, pts.size()):
-		var b: Vector2 = pts[i]
-		if b.x >= elapsed:
-			var a: Vector2 = pts[i - 1]
-			var span := b.x - a.x
-			var f := (elapsed - a.x) / span if span > 0.0001 else 0.0
-			return lerpf(a.y, b.y, f)
-	return (pts[pts.size() - 1] as Vector2).y
+	var lo := 0
+	var hi := pts.size() - 1
+	while lo < hi:
+		var mid := (lo + hi) >> 1
+		if (pts[mid] as Vector2).x < position:
+			lo = mid + 1
+		else:
+			hi = mid
+	var next: Vector2 = pts[lo]
+	if lo == 0 or next.x <= position:
+		return next.y
+	var previous: Vector2 = pts[lo - 1]
+	return lerpf(previous.y, next.y, inverse_lerp(previous.x, next.x, position))
 
 
 # The opts for a seed: the player's own track when App can supply one, otherwise the
@@ -291,11 +301,12 @@ func _input_for_step() -> bool:
 func _physics_process(delta: float) -> void:
 	if state != "running":
 		return
+	renderer.begin_tick()
 	acc += delta
 	var n := 0
 	while acc >= FIXED_DT and n < MAX_STEPS:
 		var input := _input_for_step()
-		if not is_replay():
+		if mode == "speedrun":
 			steps.append(input)
 		var was_attached := car.attached
 		var was_grabbed := car.grabbed
@@ -310,9 +321,11 @@ func _physics_process(delta: float) -> void:
 			if not reduced_motion and renderer != null:
 				renderer.zoom_pulse(0.025)
 		if ghost_car != null:
-			var gh: bool = ghost_steps[ghost_index] if ghost_index < ghost_steps.size() else false
-			ghost_index += 1
-			ghost_car.step(FIXED_DT, gh)
+			if ghost_index < ghost_steps.size() and ghost_car.alive:
+				ghost_car.step(FIXED_DT, ghost_steps[ghost_index])
+				ghost_index += 1
+			elif not ghost_car.finished:
+				renderer.ghost_visible = false
 		acc -= FIXED_DT
 		n += 1
 		if car.finished or not car.alive:
@@ -334,6 +347,10 @@ func _follow(delta: float) -> void:
 	cam_angle += U.ang_diff(cam_angle, car.angle) * minf(1.0, 6.0 * delta)
 	cam_x += (tx - cam_x) * minf(1.0, 12.0 * delta)
 	cam_y += (ty - cam_y) * minf(1.0, 12.0 * delta)
+	_update_renderer_camera()
+
+
+func _update_renderer_camera() -> void:
 	renderer.cam_x = cam_x
 	renderer.cam_y = cam_y
 	renderer.cam_angle = cam_angle
@@ -352,6 +369,7 @@ func kick(amount: float) -> void:
 func _die() -> void:
 	state = "dead"
 	set_physics_process(false)
+	renderer.snap_pose()
 	if is_replay():
 		changed.emit({"died": true, "replay": true})
 		return
@@ -370,6 +388,7 @@ func _die() -> void:
 func _finish() -> void:
 	state = "finished"
 	set_physics_process(false)
+	renderer.snap_pose()
 	if is_replay():
 		changed.emit({"finished": true, "replay": true})
 		return

@@ -25,6 +25,14 @@ func _key(code: int, pressed: bool) -> InputEventKey:
 	return e
 
 
+func _click(pressed: bool, position: Vector2) -> InputEventMouseButton:
+	var e := InputEventMouseButton.new()
+	e.button_index = MOUSE_BUTTON_LEFT
+	e.pressed = pressed
+	e.position = position
+	return e
+
+
 func _initialize() -> void:
 	var sub := SubViewport.new()
 	sub.size = Vector2i(420, 820)
@@ -40,6 +48,28 @@ func _initialize() -> void:
 	_check("default play key is Space", app.input_key == KEY_SPACE)
 	_check("default reset key is R", app.reset_key == KEY_R)
 	_check("default pause key is Esc", app.pause_key == KEY_ESCAPE)
+
+	app._start_run(1)
+	await process_frame
+	sub.push_input(_click(true, Vector2(200, 500)), true)
+	_check("a click on the road starts drifting", app.game.held)
+	sub.push_input(_key(KEY_SPACE, true), true)
+	sub.push_input(_click(false, app.btn_pause.get_global_rect().get_center()), true)
+	_check("releasing the mouse leaves a held key active", app.game.held and app.overlay == "")
+	sub.push_input(_key(KEY_SPACE, false), true)
+	_check("releasing the last input lets go", not app.game.held)
+	sub.push_input(_click(true, Vector2(200, 500)), true)
+	sub.push_input(_click(false, app.btn_pause.get_global_rect().get_center()), true)
+	_check("a mouse release over the pause button still lets go", not app.game.held and app.overlay == "")
+	sub.push_input(_key(KEY_SPACE, true), true)
+	app._notification(Node.NOTIFICATION_APPLICATION_FOCUS_OUT)
+	_check("focus loss drops the held input", not app.game.held and app.overlay == "pause")
+	app._resume_run()
+	_check("resume needs a new press to drift", not app.game.held and app.overlay == "")
+	app._watch_steps(1, "00", "Driver", 1.0)
+	app._on_pause()
+	app._restart_paused()
+	_check("restart from pause keeps replay mode", app.game.is_replay() and app.game.replay_index == 0 and app.overlay == "")
 
 	# Start a run, advance it, then press R: the run must be back at the start.
 	app._start_run(1)

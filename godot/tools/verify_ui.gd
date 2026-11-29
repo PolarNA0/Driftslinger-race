@@ -402,6 +402,7 @@ func _check_size(vp: Vector2i) -> void:
 	# Give the track a distinctive look, then check the run paints it: the theme the
 	# editor sets has to reach the renderer, or a custom track plays in the wrong colours.
 	CustomTracks.set_theme(app.editor.id, "ff0000", "00ff00")
+	app._set_mode("endless")
 	app._on_editor_play()
 	await process_frame
 	if app.game.track == null:
@@ -411,6 +412,11 @@ func _check_size(vp: Vector2i) -> void:
 			_fail("custom track has %d corners, editor built %d" % [app.game.track.fillets.size(), want_corners])
 		if app.game.mode != "speedrun":
 			_fail("custom track loaded outside speedrun")
+		if not app.hud_mode.text.begins_with("CUSTOM") or app.menu_mode != "endless":
+			_fail("custom race should show its name and preserve the selected menu mode")
+		app._retry_run()
+		if app.game.mode != "speedrun":
+			_fail("retrying a custom test should keep the custom course")
 		# The custom theme reaches the renderer (a built-in track leaves it empty).
 		var ov: Dictionary = app.game.renderer.theme_override
 		if ov.is_empty() or ov["road"] != Color("ff0000") or ov["ground"] != Color("00ff00"):

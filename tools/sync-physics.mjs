@@ -35,12 +35,12 @@ await mkdir(DEST, { recursive: true });
 
 let stale = 0;
 for (const name of FILES) {
-  const src = await readFile(join(ROOT, 'physics', name), 'utf8');
+  const src = (await readFile(join(ROOT, 'physics', name), 'utf8')).replace(/\r\n/g, '\n');
   const out = BANNER.replace(/%s/g, name) + src;
 
   const target = join(DEST, name);
   let current = null;
-  try { current = await readFile(target, 'utf8'); } catch { /* not copied yet */ }
+  try { current = (await readFile(target, 'utf8')).replace(/\r\n/g, '\n'); } catch { /* not copied yet */ }
 
   if (check) {
     if (current !== out) {

@@ -25,6 +25,7 @@ static var _shared: Net
 
 var _http: HTTPRequest
 var _busy := false
+var _attaching := false
 
 
 # The one instance every caller shares, created on first use. Static modules
@@ -56,6 +57,8 @@ func _ready() -> void:
 # HTTPRequest refuses to send outside the tree, and a caller may arrive before
 # the tree is up (a headless script, or the first frame of the game).
 func _attach() -> void:
+	if is_node_ready():
+		return
 	var loop := Engine.get_main_loop()
 	if not (loop is SceneTree):
 		return
@@ -64,10 +67,10 @@ func _attach() -> void:
 	# before then either, so this only awaits once the loop is actually running.
 	while tree.root == null:
 		await tree.process_frame
-	if not is_inside_tree():
-		tree.root.add_child(self)
-	if _http == null:
-		_ready()
+	if not _attaching:
+		_attaching = true
+		tree.root.add_child.call_deferred(self)
+	await ready
 
 
 func get_json(url: String, headers: PackedStringArray = PackedStringArray()) -> Dictionary:
@@ -105,7 +108,9 @@ func _send(method: int, url: String, headers: PackedStringArray, body: String) -
 	var text := raw.get_string_from_utf8()
 	var parsed: Variant = null
 	if text != "":
-		parsed = JSON.parse_string(text)
+		var json := JSON.new()
+		if json.parse(text) == OK:
+			parsed = json.data
 
 	return {
 		"ok": status >= 200 and status < 300,
